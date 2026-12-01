@@ -62,10 +62,11 @@ function getRegionCities() {
 }
 
 async function fetchGhJson(apiPath) {
+  if (!hasFlag("from-gh")) return [];
   const headers = { "User-Agent": "metro-ai-pmtiles", Accept: "application/vnd.github+json" };
   if (process.env.GITHUB_TOKEN) headers.Authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
   const res = await fetch(`https://api.github.com/repos/${GH_REPO}/contents/${apiPath}`, { headers });
-  if (res.status === 404) return [];
+  if (res.status === 401 || res.status === 403 || res.status === 404) return [];
   if (!res.ok) throw new Error(`GitHub API HTTP ${res.status} on ${apiPath}`);
   return await res.json();
 }
@@ -117,13 +118,13 @@ async function planJobs(s3) {
   const styles = parseStyles(getArg("styles", "all"));
   const force = hasFlag("force") || process.env.INPUT_FORCE === "true";
 
-  const ghRoot = await fetchGhJson("freetodo/renders");
+  const ghRoot = hasFlag("from-gh") ? await fetchGhJson("freetodo/renders") : [];
   const ghCities = new Set(Array.isArray(ghRoot) ? ghRoot.filter((e) => e.type === "dir").map((e) => e.name.toLowerCase()) : []);
   const targetCities = filterCities ? regionCities.filter((c) => filterCities.has(c)) : regionCities;
 
   const jobs = [];
-  for (const city of targetCities) {
-    const renders = await discoverCityRenders(s3, city, ghCities);
+  const cityRenders = await Promise.all(targetCities.map(async (c) => [c, await discoverCityRenders(s3, c, ghCities)]));
+  for (const [city, renders] of cityRenders) {
     if (!renders.length) continue;
     for (const style of styles) {
       const matching = renders.filter((r) => r.style === style);
