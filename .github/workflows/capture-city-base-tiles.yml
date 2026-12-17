@@ -1,0 +1,434 @@
+name: Capture city base tiles
+
+# Renders a city's base-tile set with the vendored isometric renderer
+# (scripts/isometric-render) on GitHub Actions runners.
+#
+# mode=cbd       a cells x cells block of native z14 tiles centred on
+#                lat/lon, plus every native z15 child of those cells.
+# mode=manhattan the z14 cells that intersect the Manhattan Island polygon
+#                (33 cells) plus their z15 children.
+#
+# Two cameras are captured for every cell:
+#   topdown  the repo's flagship recipe - zoom 15.0, pitch 34, vector only.
+#            A 1024px capture at zoom 15.0 spans exactly one native z14 tile,
+#            so the 1/2 slice lands on the real web-mercator tile grid.
+#   iso3d    the legacy isometric.nyc camera - azimuth -15, elevation -45
+#            (pitch 58), view_height solved so the capture covers the cell.
+#
+# Output: one workflow artifact named base-tiles-<city>, containing
+#   z14/      top-down base tiles      512x512 PNG
+#   z15/      top-down z15 children    512x512 PNG
+#   z14-3d/   isometric.nyc 3D tiles   512x512 PNG
+#   z15-3d/   isometric.nyc 3D z15     512x512 PNG
+#   manifest.json
+
+on:
+  # The city sweep (capture-city-3d-sweep.yml) calls this workflow once per
+  # city, so the capture logic exists in exactly one place.
+  workflow_call:
+    inputs:
+      mode:
+        type: string
+        default: "cbd"
+      city:
+        type: string
+        default: "manhattan"
+      lat:
+        type: string
+        default: "40.71"
+      lon:
+        type: string
+        default: "-74.01"
+      cells:
+        type: string
+        default: "2"
+      cameras:
+        type: string
+        default: "both"
+      bbox:
+        type: string
+        default: ""
+      sat_levels:
+        type: string
+        default: "14"
+      shards:
+        type: string
+        default: "6"
+      no_sat:
+        type: boolean
+        default: false
+      patch_satellite:
+        type: boolean
+        default: true
+    # Named secrets this workflow needs. The caller passes them with
+    # `secrets: inherit`; `inherit` is only valid on the CALLING job, not
+    # under on.workflow_call, where GitHub rejects the whole workflow.
+    secrets:
+      CF_ACCOUNT_ID:
+        required: true
+      R2_ACCESS_KEY_ID:
+        required: true
+      R2_SECRET_ACCESS_KEY:
+        required: true
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "cbd (a block around lat/lon) or manhattan (polygon)"
+        required: false
+        default: "cbd"
+      city:
+        description: "City slug, used for the artifact name"
+        required: false
+        default: "manhattan"
+      lat:
+        description: "CBD centre latitude (cbd mode)"
+        required: false
+        default: "40.71"
+      lon:
+        description: "CBD centre longitude (cbd mode)"
+        required: false
+        default: "-74.01"
+      cells:
+        description: "z14 cells per side of the CBD block (cbd mode)"
+        required: false
+        default: "2"
+      cameras:
+        description: "Which camera passes to capture: both | topdown (2D) | iso3d (3D)"
+        required: false
+        default: "both"
+      bbox:
+        description: "Optional scope bbox minLon,minLat,maxLon,maxLat (cbd mode). Overrides the cells/lat/lon block."
+        required: false
+        default: ""
+      sat_levels:
+        description: "Levels of patched satellite to extract as AI conditioning images"
+        required: false
+        default: "14"
+      shards:
+        description: "Parallel shard count (one runner per shard)"
+        required: false
+        default: "6"
+      shard_ids:
+        description: "Optional comma-separated shard indices to run (empty = all). Use to recover a single failed shard."
+        required: false
+        default: ""
+      merge_run_ids:
+        description: "Optional comma-separated workflow run ids whose shard artifacts to merge alongside this run's"
+        required: false
+        default: ""
+      no_sat:
+        description: "Vector-only renders (skip ESRI satellite + terrarium DEM)"
+        type: boolean
+        required: false
+        default: false
+      patch_satellite:
+        description: "Run the water+forest satellite patcher for this city (only if the R2 sources exist)"
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: read
+  # the merge job pulls shard artifacts from earlier runs with the gh CLI,
+  # which reads the artifacts API and needs its own scope
+  actions: read
+
+concurrency:
+  group: capture-base-tiles-${{ inputs.mode }}-${{ inputs.city }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      shards: ${{ steps.plan.outputs.shards }}
+      shard_count: ${{ steps.plan.outputs.shard_count }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build the capture plan
+        id: plan
+        env:
+          MODE: ${{ inputs.mode }}
+          CITY: ${{ inputs.city }}
+          LAT: ${{ inputs.lat }}
+          LON: ${{ inputs.lon }}
+          CELLS: ${{ inputs.cells }}
+          CAMERAS: ${{ inputs.cameras }}
+          BBOX: ${{ inputs.bbox }}
+        run: |
+          set -euo pipefail
+          if [ "$MODE" = "manhattan" ]; then
+            node scripts/isometric-capture/plan-manhattan.mjs --cameras "$CAMERAS" --out plan.json
+          else
+            PARGS=(--city "$CITY" --lat "$LAT" --lon "$LON" --cells "$CELLS" --cameras "$CAMERAS" --out plan.json)
+            if [ -n "$BBOX" ]; then PARGS+=(--bbox "$BBOX"); fi
+            node scripts/isometric-capture/plan-city.mjs "${PARGS[@]}"
+          fi
+          TASKS=$(jq '.tasks | length' plan.json)
+          N=$(printf '%s' '${{ inputs.shards }}' | tr -cd '0-9')
+          [ -z "$N" ] && N=6
+          [ "$N" -lt 1 ] && N=1
+          [ "$N" -gt 40 ] && N=40
+          if [ "$N" -gt "$TASKS" ]; then N=$TASKS; fi
+          echo "tasks=$TASKS  shards=$N  city=$CITY"
+          # The matrix is the full 0..N-1 range, optionally narrowed to the
+          # shard indices named by shard_ids. shard_count stays N so the
+          # capture script's i % SHARDS task split is unchanged.
+          N_SHARDS="$N" SHARD_IDS="${{ inputs.shard_ids }}" node -e '
+            const N = Number(process.env.N_SHARDS);
+            const ids = (process.env.SHARD_IDS || "").split(/[,\s]+/).filter(Boolean).map(Number);
+            const all = Array.from({ length: N }, (_, i) => i);
+            const sel = ids.length ? all.filter((i) => ids.includes(i)) : all;
+            console.log("shards=" + JSON.stringify(sel));
+          ' >> "$GITHUB_OUTPUT"
+          echo "shard_count=$N" >> "$GITHUB_OUTPUT"
+
+  # The water+forest satellite patcher. It reads two objects from R2 and writes
+  # three (patched satellite, water mask, forest mask). The gate makes the
+  # decision explicit instead of letting the patcher skip the city silently.
+  satellite:
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install dependencies
+        run: npm install --no-save --no-audit --no-fund sharp pmtiles @aws-sdk/client-s3
+
+      - name: "Gate: check the satellite and vector sources in R2"
+        id: gate
+        env:
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          CITY: ${{ inputs.city }}
+        run: |
+          set +e
+          node scripts/isometric-capture/gate-satellite-sources.mjs --city "$CITY" --out satellite-gate.json
+          rc=$?
+          set -e
+          echo "gate_rc=$rc" >> "$GITHUB_OUTPUT"
+          ALREADY=$(node -e "try{console.log(require('./satellite-gate.json').alreadyPatched?'true':'false')}catch(e){console.log('false')}")
+          echo "already_patched=$ALREADY" >> "$GITHUB_OUTPUT"
+          echo "### Satellite source gate: $CITY" >> "$GITHUB_STEP_SUMMARY"
+          echo '```json' >> "$GITHUB_STEP_SUMMARY"
+          cat satellite-gate.json >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Run the water + forest satellite patcher
+        if: steps.gate.outputs.gate_rc == '0' && inputs.patch_satellite == true && steps.gate.outputs.already_patched == 'false'
+        env:
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          CITY: ${{ inputs.city }}
+        run: node scripts/build_satellite_patched_v6_r2.mjs --cities "$CITY" --local-out work/satellite
+
+      - name: Extract the per-cell patched conditioning images
+        if: steps.gate.outputs.gate_rc == '0' && inputs.patch_satellite == true
+        env:
+          MODE: ${{ inputs.mode }}
+          CITY: ${{ inputs.city }}
+          LAT: ${{ inputs.lat }}
+          LON: ${{ inputs.lon }}
+          CELLS: ${{ inputs.cells }}
+          CAMERAS: ${{ inputs.cameras }}
+          BBOX: ${{ inputs.bbox }}
+          SAT_LEVELS: ${{ inputs.sat_levels }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          set -euo pipefail
+          if [ "$MODE" = "manhattan" ]; then
+            node scripts/isometric-capture/plan-manhattan.mjs --cameras "$CAMERAS" --out plan.json
+          else
+            PARGS=(--city "$CITY" --lat "$LAT" --lon "$LON" --cells "$CELLS" --cameras "$CAMERAS" --out plan.json)
+            if [ -n "$BBOX" ]; then PARGS+=(--bbox "$BBOX"); fi
+            node scripts/isometric-capture/plan-city.mjs "${PARGS[@]}"
+          fi
+          PM=""
+          if [ -f "work/satellite/$CITY-satellite-patched-v6.pmtiles" ]; then
+            PM="--pmtiles work/satellite/$CITY-satellite-patched-v6.pmtiles"
+          fi
+          node scripts/isometric-capture/extract-patched-satellite.mjs \
+            --city "$CITY" --plan plan.json $PM \
+            --levels "$SAT_LEVELS" \
+            --out satellite-patched
+
+      - name: Upload the gate result and the patched conditioning images
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: base-tiles-${{ inputs.city }}-satellite
+          path: |
+            satellite-gate.json
+            satellite-patched/
+          retention-days: 30
+          if-no-files-found: warn
+
+  capture:
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.shards) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install capture dependencies
+        run: |
+          set -euo pipefail
+          npm install --no-save --no-audit --no-fund playwright@latest sharp@0.33.5
+          npx playwright install --with-deps chromium
+
+      - name: Build the isometric renderer
+        working-directory: scripts/isometric-render
+        run: |
+          set -euo pipefail
+          npm install --no-audit --no-fund
+          npm run build
+
+      - name: Capture shard ${{ matrix.shard }}
+        env:
+          SHARD: ${{ matrix.shard }}
+          SHARD_COUNT: ${{ needs.plan.outputs.shard_count }}
+          NO_SAT: ${{ inputs.no_sat }}
+          MODE: ${{ inputs.mode }}
+          CITY: ${{ inputs.city }}
+          LAT: ${{ inputs.lat }}
+          LON: ${{ inputs.lon }}
+          CELLS: ${{ inputs.cells }}
+          CAMERAS: ${{ inputs.cameras }}
+          BBOX: ${{ inputs.bbox }}
+        run: |
+          set -euo pipefail
+          if [ "$MODE" = "manhattan" ]; then
+            node scripts/isometric-capture/plan-manhattan.mjs --cameras "$CAMERAS" --out plan.json
+          else
+            PARGS=(--city "$CITY" --lat "$LAT" --lon "$LON" --cells "$CELLS" --cameras "$CAMERAS" --out plan.json)
+            if [ -n "$BBOX" ]; then PARGS+=(--bbox "$BBOX"); fi
+            node scripts/isometric-capture/plan-city.mjs "${PARGS[@]}"
+          fi
+          ARGS=(--plan plan.json --out out)
+          if [ "$NO_SAT" = "true" ]; then ARGS+=(--no-sat); fi
+          node scripts/isometric-capture/capture-base-tiles.mjs "${ARGS[@]}" --shard "$SHARD" --shards "$SHARD_COUNT"
+
+      - name: Upload shard ${{ matrix.shard }}
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: base-tiles-${{ inputs.city }}-shard-${{ matrix.shard }}
+          path: out/
+          retention-days: 30
+          if-no-files-found: warn
+
+  merge:
+    needs: [plan, capture]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install merge dependencies
+        run: |
+          set -euo pipefail
+          npm install --no-save --no-audit --no-fund sharp@0.33.5
+
+      - name: Rebuild the capture plan
+        env:
+          MODE: ${{ inputs.mode }}
+          CITY: ${{ inputs.city }}
+          LAT: ${{ inputs.lat }}
+          LON: ${{ inputs.lon }}
+          CELLS: ${{ inputs.cells }}
+          CAMERAS: ${{ inputs.cameras }}
+          BBOX: ${{ inputs.bbox }}
+        run: |
+          set -euo pipefail
+          if [ "$MODE" = "manhattan" ]; then
+            node scripts/isometric-capture/plan-manhattan.mjs --cameras "$CAMERAS" --out plan.json
+          else
+            PARGS=(--city "$CITY" --lat "$LAT" --lon "$LON" --cells "$CELLS" --cameras "$CAMERAS" --out plan.json)
+            if [ -n "$BBOX" ]; then PARGS+=(--bbox "$BBOX"); fi
+            node scripts/isometric-capture/plan-city.mjs "${PARGS[@]}"
+          fi
+
+      - name: Download every shard
+        uses: actions/download-artifact@v4
+        with:
+          pattern: base-tiles-${{ inputs.city }}-shard-*
+          path: merged
+
+      - name: Download shards from earlier runs
+        if: inputs.merge_run_ids != ''
+        env:
+          MERGE_RUN_IDS: ${{ inputs.merge_run_ids }}
+          GH_TOKEN: ${{ github.token }}
+          SHARD_COUNT: ${{ needs.plan.outputs.shard_count }}
+          LOCAL_SHARDS: ${{ needs.plan.outputs.shards }}
+          CITY: ${{ inputs.city }}
+        run: |
+          set -euo pipefail
+          # Pull only the shards this run did NOT capture itself. Pulling a
+          # shard that this run also produced writes two copies of the same
+          # tile into the merged tree and the audit counts it twice.
+          LOCAL=$(echo "$LOCAL_SHARDS" | tr -cd '0-9,')
+          echo "this run captured shards: $LOCAL"
+          for RUN in $(echo "$MERGE_RUN_IDS" | tr ',' ' '); do
+            [ -z "$RUN" ] && continue
+            echo "waiting for run $RUN to finish"
+            for attempt in $(seq 1 60); do
+              STATUS=$(gh run view "$RUN" --repo "$GITHUB_REPOSITORY" --json status --jq .status 2>/dev/null || echo unknown)
+              [ "$STATUS" = "completed" ] && break
+              sleep 20
+            done
+            echo "pulling shard artifacts from run $RUN (status=$STATUS)"
+            for i in $(seq 0 $((SHARD_COUNT - 1))); do
+              if echo "$LOCAL" | tr ',' '\n' | grep -qx "$i"; then
+                echo "  shard $i was captured here, skipping"
+                continue
+              fi
+              ATT="base-tiles-$CITY-shard-$i"
+              for attempt in 1 2 3; do
+                if gh run download "$RUN" --repo "$GITHUB_REPOSITORY" --pattern "$ATT" --dir merged; then
+                  echo "  got $ATT"
+                  break
+                fi
+                echo "  attempt $attempt: $ATT not available yet"
+                sleep 20
+              done
+            done
+          done
+
+      - name: Merge and audit
+        run: |
+          set -euo pipefail
+          node scripts/isometric-capture/merge-base-tiles.mjs --in merged --out out-final --plan plan.json
+
+      - name: Upload the merged artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: base-tiles-${{ inputs.city }}
+          path: out-final/
+          retention-days: 30
+          if-no-files-found: warn
